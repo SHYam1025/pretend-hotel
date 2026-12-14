@@ -1,0 +1,35 @@
+# Engineering Report
+
+## System architecture
+
+- **API boundary — `HotelAPIClient`:** wraps the hotel API's status, room, booking, event, assignment, cleaning, repair, and reply operations. Requests are throttled to a minimum interval; HTTP 429, server-side 5xx responses, and network exceptions receive bounded retries with increasing waits. Action responses and incoming events are written to the structured trace.
+- **Operations loop — `HotelController`:** waits for an active day, refreshes rooms on each poll and bookings on five-minute hotel-time slots, consumes events using a cursor plus event-ID deduplication, and then schedules repairs, cleaning, and upcoming arrivals. In-memory state tracks bookings, room occupancy, cleaning/repair work, notices, and replies.
+- **Constraint parsing and scoring:** comments and booking fields become minimum room-type rank, mobility/step-free needs, floor limits/preferences, quiet preference, and specific-room requests. Hard eligibility filters exclude occupied, reserved, dirty, in-progress, blocked, undersized, or floor-incompatible rooms; a score then ranks eligible candidates. Floor-1 rooms (especially 105) are preserved for step-free guests unless the arrival is a soft fallback.
+- **Rejection recovery:** for checked-in bookings whose local room appears unoccupied, the controller treats the assignment as potentially rejected, upgrades inferred capacity and/or mobility preference, and retries room selection. Booking changes also trigger reassessment of existing assignments.
+- **Housekeeping and repair:** at most two cleans and one repair are tracked concurrently. Checkouts mark rooms dirty; completed-work events update local state. Message-classified room problems queue repairs, and notice-driven rooms can be relocated and prioritized for cleaning.
+- **Messages and escalation:** regular-expression word boundaries and rule-based multilingual keyword/phrase lists classify topics and draft deterministic replies. Safety and refund/financial requests are escalated; repair, noise, late/early arrival, and lost-property messages receive templated responses. The `replied_messages` set prevents duplicate replies during a process run.
+- **Mid-day notices:** the notice handler records and alerts on notices, attempts to parse room numbers or explicit floor closure/outage language, blocks affected inventory, relocates occupants, and prioritizes required cleaning. Parsing remains heuristic: lift-access wording and the scope/duration of a notice are not represented as a normalized, validated policy object.
+
+## Practice-run progression
+
+Development progressed through early event-cursor and lifecycle corrections, multilingual message coverage, booking synchronization, and mid-day notice handling. Later practice passes improved room-capacity/mobility constraints, preserved scarce Floor-1 rooms for step-free guests, and added recovery after rejected assignments. A later practice run reached **90/100** with Floor-1 preservation and rejection recovery in place. These are practice-run results, not a claim that every rule is now reliable under contention.
+
+## Final 30-minute run
+
+The final run scored **67/100 overall**, with **10/10 for cleaning**. The controller completed the hotel day through **22:00**. The local run artifacts are `logs/hotel_run_20261214_213820.log` and `logs/trace_20261214_213820.jsonl`; `logs/` is excluded from the public commit. The log summary records 17 tracked bookings, 11 replied messages, and one notice.
+
+Key observations and edge cases:
+
+- The API intermittently returned `503 Service Unavailable`; the client retried with bounded backoff. Near the lift notice's deadline, an events poll received a 503 and succeeded on retry around hotel time 16:25–16:26. A room clean began at **16:26** and was reported ready at **16:56**, eight minutes after the notice's **16:48** move-by deadline. This illustrates how request retries plus work duration can consume a deadline window; the trace does not establish that this particular clean was the room move required by the notice.
+- The 13:48 notice said the lift stopped above floor 2, guests with children should not use stairs, affected guests had to move by 16:48, and the same rule applied to later arrivals. The notice was recorded and alerted, but its lift-specific wording is not an explicit trigger in the current floor/room-blocking rules. A notice being received therefore does not prove that the access restriction was enforced.
+- Room availability is a shared mutable resource. The trace shows repeat assignment attempts for the same booking to different rooms (for example, B7649, B7677, and B7660), consistent with stale local state and non-atomic assign/occupancy updates. Cleaning also saw a contention rejection when a cleaner was already in a room.
+- Mobility and capacity requirements need consistent propagation across both current and future stays. Step-free/crutches cues imply Floor-1 selection, while children and additional companions can raise room capacity needs; satisfying one constraint must not silently violate the other. The run includes a child/step-free booking, while the parser's keyword heuristics warrant explicit adversarial tests for variants and conflicts.
+- The final message sample also exposed classification false positives: a lost-ring report was routed to repair, while an indirect bill/refund concern was treated as a generic question. These remain rule-coverage and semantic-classification risks.
+
+## Recommended hardening
+
+1. **Atomic room locking:** make assignment and reservation a single server-side transaction if supported. Otherwise add a local reservation/claim state before issuing a request, verify the response and fresh room/booking state, release failed claims, and avoid sending repeat assignments while an earlier attempt is unresolved. Use idempotency keys where the API supports them.
+2. **Constraint propagation:** represent guest requirements as structured hard constraints versus soft preferences, carry them through booking changes, arrivals, reassignments, notice evacuations, and rejection recovery, and validate every candidate against the complete constraint set. Add tests for children plus mobility needs, crutches, extra companions, conflicting floor requests, multilingual phrasing, and notice deadlines.
+3. **Persist reply state:** persist message IDs only after a confirmed successful reply, reload them after restart, and define recovery for uncertain network outcomes. This prevents duplicate replies across process restarts without suppressing a message whose prior reply failed.
+4. **Notice and deadline handling:** parse notices into explicit affected floors/rooms, access/capacity rules, effective period, required action, and deadline. Reconcile parsed requirements against current and future bookings, estimate cleaning/relocation lead time, and surface an escalation when a deadline cannot be met.
+5. **Credential hygiene:** both scripts now require environment-based credentials. Rotate any credential previously embedded in a working copy, committed, or shared, and keep it out of source control.
